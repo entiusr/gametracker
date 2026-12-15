@@ -1,0 +1,11 @@
+# Personal data created by the app - never commit (contains API keys and your library)
+game_tracker_data.json
+*.broken.json
+*.lock
+*.tmp
+image_cache/
+.gt_write_test_*
+
+# Python
+__pycache__/
+*.pyc
