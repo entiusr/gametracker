@@ -53,7 +53,8 @@ Per-device settings (device name, data folder, Epic login) are stored locally in
 `%APPDATA%\GameTracker\config.json` (Windows) or `~/.config/game-tracker/config.json`, never on the share.
 
 To keep each PC's installed games up to date automatically, run **`Schedule device report.bat`** once on that PC
-(it runs `game_tracker.py --report` at logon and every 6 hours).
+(it runs `game_tracker.py --report` at logon and every 6 hours). To switch that off again, run
+**`Remove device report schedule.bat`**.
 
 On a Steam Deck the network share must be mounted as a normal folder (not just opened in the file browser).
 
@@ -64,6 +65,7 @@ On a Steam Deck the network share must be mounted as a normal folder (not just o
 | `game_tracker.py` | The app (web UI, syncs, scans) |
 | `Start Game Tracker.bat` | Windows launcher (also works from a `\\NAS\...` path) |
 | `Schedule device report.bat` | Creates Windows scheduled tasks for automatic device scans |
+| `Remove device report schedule.bat` | Removes those scheduled tasks again |
 | `start_game_tracker.sh` | Linux / Steam Deck launcher |
 | `game_tracker_data.json` | Your shared library data, created on first run (**not** in this repository) |
 | `image_cache/` | Cached artwork, created on first run (**not** in this repository) |

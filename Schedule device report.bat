@@ -8,5 +8,5 @@ if not defined PYW (echo Python not found. Install it from python.org first. & p
 schtasks /Create /F /TN "Game Tracker device report" /SC HOURLY /MO 6 /TR "\"%PYW%\" \"%SCRIPT%\" --report"
 schtasks /Create /F /TN "Game Tracker device report (logon)" /SC ONLOGON /DELAY 0005:00 /TR "\"%PYW%\" \"%SCRIPT%\" --report"
 echo.
-echo Scheduled. Remove later with:  schtasks /Delete /TN "Game Tracker device report" /F
+echo Scheduled. To switch automatic scans off again, run "Remove device report schedule.bat".
 pause
