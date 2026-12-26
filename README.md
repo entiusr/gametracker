@@ -13,9 +13,13 @@ network drive.
   Steam playtime and last played. Filters for *Not on Steam*, *On 2+ launchers*, *Installed*, *Never played*,
   *Imported* and per device. Click a badge to launch the game through that launcher.
 - **Wishlist**: your Steam wishlist with current prices and discounts, flagging games you already own on
-  Epic, Ubisoft or Xbox so you don't buy them twice.
-- **Insights**: duplicates across launchers or devices, wishlist games you already own, wishlist games on sale
-  that you don't own anywhere, Steam backlog and most played.
+  Epic, Ubisoft or Xbox so you don't buy them twice. The *On sale* view is split into **Games**, **DLC** and
+  **Other** (soundtracks, software), and each DLC shows its base game and whether you own that on Steam.
+- **Achievements**: Steam achievement progress per game (with a 🏆 at 100%), and for games you own only on
+  Epic, Ubisoft or Xbox, how many achievements the Steam version has. Loaded in the background; later syncs only
+  refetch games you played since the last check.
+- **Insights**: duplicates across launchers or devices, wishlist games you already own, wishlist games and DLC
+  on sale that you don't own anywhere, achievement totals, games closest to 100%, Steam backlog and most played.
 - **Name matching** ignores editions: *DOOM Eternal Deluxe Edition* on Epic is the same game as *DOOM Eternal*
   on Steam.
 - **Artwork** for every game (Steam store art looked up by exact title, Epic art as fallback), cached in
@@ -26,7 +30,8 @@ network drive.
 | Launcher | Owned games | Installed on this device |
 |---|---|---|
 | Steam | Steam Web API (free key) | Steam library folders |
-| Steam wishlist | Steam API, with prices for your country | |
+| Steam wishlist | Steam API, with prices for your country, split into games / DLC | |
+| Steam achievements | Steam API (needs *Game details* set to Public) | |
 | Epic | *Connect Epic account* (unofficial, same login flow as Legendary/Heroic), Legendary or Heroic | Classic launcher manifests and the new launcher (2026) install log, Legendary/Heroic |
 | Ubisoft | Import a list (one title per line, CSV or JSON) | Ubisoft Connect (Windows registry) |
 | Xbox | OpenXBL play history (optional free key from xbl.io) | `XboxGames` folders on any drive |

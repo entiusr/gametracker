@@ -86,6 +86,7 @@ def default_data():
         "settings": {"steam_api_key": "", "steam_id": "", "openxbl_key": "", "country": "NL", "language": "english"},
         "games": {p: [] for p in PLATFORMS},
         "wishlist": [], "devices": {}, "synced": {}, "art": {}, "art_checked": {}, "epic_catalog": {},
+        "achievements": {}, "ach_schema": {},
     }
 
 
@@ -95,7 +96,7 @@ def parse_data(text):
     data["settings"].update({k: v for k, v in saved.get("settings", {}).items() if k in data["settings"]})
     for p in PLATFORMS:
         data["games"][p] = saved.get("games", {}).get(p, [])
-    for k in ("wishlist", "devices", "synced", "art", "art_checked", "epic_catalog"):
+    for k in ("wishlist", "devices", "synced", "art", "art_checked", "epic_catalog", "achievements", "ach_schema"):
         data[k] = saved.get(k, data[k])
     return data
 
@@ -470,6 +471,10 @@ def sync_steam(_body):
     return f"Steam: {len(recs)} games"
 
 
+STORE_TYPES = {0: "game", 2: "game", 4: "dlc", 1: "other", 3: "other", 5: "other", 6: "other", 7: "other",
+               11: "other", 13: "other"}  # Steam store item types: 0 game, 4 DLC, 11 soundtrack, 6 software ...
+
+
 def sync_wishlist(_body):
     with LOCK:
         reload_if_changed()
@@ -480,13 +485,13 @@ def sync_wishlist(_body):
         params["key"] = s["steam_api_key"]
     items = http_json("https://api.steampowered.com/IWishlistService/GetWishlist/v1/?"
                       + urllib.parse.urlencode(params)).get("response", {}).get("items", [])
-    details = {}
+    details, parents_known = {}, {}
     appids = [it["appid"] for it in items]
     cc, lang = (s.get("country") or "NL").upper(), s.get("language") or "english"
     for i in range(0, len(appids), 50):
         inp = {"ids": [{"appid": a} for a in appids[i:i + 50]],
                "context": {"language": lang, "country_code": cc, "steam_realm": 1},
-               "data_request": {"include_release": True}}
+               "data_request": {"include_release": True, "include_basic_info": True}}
         try:
             r = http_json("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?"
                           + urllib.parse.urlencode({"input_json": json.dumps(inp)}))
@@ -501,10 +506,24 @@ def sync_wishlist(_body):
         bpo = d.get("best_purchase_option") or {}
         rel = d.get("release") or {}
         name = d.get("name")
-        if not name:  # fallback, one request per game
-            try:
+        kind = STORE_TYPES.get(d.get("type")) if d.get("type") is not None else None
+        parent = (d.get("related_items") or {}).get("parent_appid")
+        info = None
+        if not name or (kind == "dlc" and not parent):
+            try:  # fallback, one request per item: name/price if missing, base game of a DLC
                 ad = http_json(f"https://store.steampowered.com/api/appdetails?appids={a}&cc={cc}&l={lang}")
-                info = ad.get(str(a), {}).get("data", {})
+                info = ad.get(str(a), {}).get("data", {}) or {}
+            except Exception:
+                info = {}
+            kind = kind or {"game": "game", "dlc": "dlc"}.get(info.get("type"), "other" if info.get("type") else None)
+            full = info.get("fullgame") or {}
+            if full.get("appid"):
+                parent = parent or int(full["appid"])
+                parents_known[int(full["appid"])] = full.get("name")
+        if kind is None:
+            kind = "dlc" if parent else "game"
+        if not name and info:
+            try:
                 name = info.get("name")
                 po = info.get("price_overview") or {}
                 bpo = {"formatted_final_price": po.get("final_formatted"),
@@ -520,14 +539,35 @@ def sync_wishlist(_body):
             "original_price": bpo.get("formatted_original_price"),
             "price_cents": int(cents) if cents not in (None, "") else None,
             "discount": bpo.get("discount_pct") or 0, "coming_soon": bool(rel.get("is_coming_soon")),
+            "kind": kind, "parent_appid": int(parent) if parent else None,
         })
+    # Names of the base games the wishlisted DLC belongs to
+    with LOCK:
+        names = {int(g["id"]): g["name"] for g in DATA["games"]["steam"] if str(g["id"]).isdigit()}
+    names.update({w["appid"]: w["name"] for w in out})
+    names.update({k: v for k, v in parents_known.items() if v})
+    missing = sorted({w["parent_appid"] for w in out if w["parent_appid"] and w["parent_appid"] not in names})
+    for i in range(0, len(missing), 50):
+        inp = {"ids": [{"appid": a} for a in missing[i:i + 50]],
+               "context": {"language": lang, "country_code": cc, "steam_realm": 1}, "data_request": {}}
+        try:
+            r = http_json("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?"
+                          + urllib.parse.urlencode({"input_json": json.dumps(inp)}))
+            for si in r.get("response", {}).get("store_items", []):
+                if si.get("name"):
+                    names[si.get("appid") or si.get("id")] = si["name"]
+        except Exception as e:
+            print("Base game names lookup failed:", e)
+    for w in out:
+        w["parent_name"] = names.get(w["parent_appid"]) if w["parent_appid"] else None
     with mutate():
         DATA["wishlist"] = out
         DATA["synced"]["wishlist"] = int(time.time())
         save()
     if not out:
         return "Wishlist is empty (or private: set 'Game details' to Public in Steam privacy settings)."
-    return f"Wishlist: {len(out)} games"
+    n = {k: sum(1 for w in out if w["kind"] == k) for k in ("game", "dlc", "other")}
+    return f"Wishlist: {n['game']} games, {n['dlc']} DLC" + (f", {n['other']} other" if n["other"] else "")
 
 
 def sync_xbox(_body):
@@ -554,6 +594,174 @@ def sync_xbox(_body):
                      "source": "api", "last_played": ts, "devices": t.get("devices") or []})
     upsert("xbox", recs, replace_source="api")
     return f"Xbox: {len(recs)} games from your Xbox history"
+
+
+# --------------------------------------------------------------------------- Steam achievements
+# Progress for owned Steam games, and for games owned elsewhere: how many achievements the Steam version has.
+# Runs as a background job (one request per game); later runs only refetch games played since the last check.
+
+ACH_JOB = {"running": False, "done": 0, "total": 0, "msg": "", "started": 0}
+ACH_REFRESH = 30 * 86400        # recheck at least monthly (games get new achievements with DLC/updates)
+ACH_NONE_REFRESH = 90 * 86400   # games without achievements: recheck every 3 months
+
+
+def steam_appid_from_art(url):
+    m = re.search(r"/apps/(\d+)/", url or "")
+    return m.group(1) if m else None
+
+
+def ach_todo():
+    """Which Steam games need their progress (re)loaded, and which Steam versions of non-Steam games need a count."""
+    with LOCK:
+        reload_if_changed()
+        d = json.loads(json.dumps({k: DATA[k] for k in ("games", "art", "achievements", "ach_schema")}))
+    now = time.time()
+    players = []
+    for g in d["games"]["steam"]:
+        if g.get("source") != "api":
+            continue
+        a = d["achievements"].get(g["id"])
+        lp = g.get("last_played") or 0
+        if (not a or (a.get("total") == 0 and now - a.get("fetched", 0) > ACH_NONE_REFRESH)
+                or (a.get("total") and (lp > a.get("lp", 0) or now - a.get("fetched", 0) > ACH_REFRESH))):
+            players.append((lp, g["id"]))
+    players = [appid for _, appid in sorted(players, reverse=True)]  # most recently played first
+    steam_keys = {norm(g["name"]) for g in d["games"]["steam"]}
+    other_keys = {norm(g["name"]) for p in PLATFORMS[1:] for g in d["games"][p]}
+    schemas = set()
+    for k, url in d["art"].items():
+        appid = steam_appid_from_art(url)
+        if appid and k in other_keys and k not in steam_keys:
+            sc = d["ach_schema"].get(appid)
+            if not sc or now - sc.get("fetched", 0) > ACH_REFRESH:
+                schemas.add(appid)
+    return players, sorted(schemas)
+
+
+class SteamRateLimited(Exception):
+    pass
+
+
+def _steam_get(url):
+    try:
+        return http_json(url, timeout=20)
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read().decode("utf-8"))
+        except Exception:
+            body = {}
+        if e.code == 429:
+            raise SteamRateLimited()
+        return {"_http": e.code, **body}
+
+
+def fetch_player_achievements(appid, key, sid):
+    r = _steam_get("https://api.steampowered.com/ISteamUserStats/GetPlayerAchievements/v1/?"
+                   + urllib.parse.urlencode({"appid": appid, "steamid": sid, "key": key}))
+    ps = r.get("playerstats") or {}
+    err = str(ps.get("error") or "")
+    if r.get("_http") == 403 or "not public" in err.lower():
+        raise UserError("Steam won't share your achievements: set 'Game details' to Public in your Steam privacy settings.")
+    if not ps.get("success", True) or r.get("_http"):
+        if "no stats" in err.lower() or r.get("_http") == 400:
+            return {"done": 0, "total": 0}
+        raise RuntimeError(err or f"HTTP {r.get('_http')}")
+    achs = ps.get("achievements") or []
+    done = [a for a in achs if a.get("achieved")]
+    return {"done": len(done), "total": len(achs),
+            "last_unlock": max((a.get("unlocktime") or 0 for a in done), default=0) or None}
+
+
+def fetch_schema_count(appid, key):
+    r = _steam_get("https://api.steampowered.com/ISteamUserStats/GetSchemaForGame/v2/?"
+                   + urllib.parse.urlencode({"appid": appid, "key": key}))
+    if r.get("_http") and r.get("_http") != 400:
+        raise RuntimeError(f"HTTP {r['_http']}")
+    achs = ((r.get("game") or {}).get("availableGameStats") or {}).get("achievements") or []
+    return {"total": len(achs)}
+
+
+def ach_worker(players, schemas, key, sid):
+    results, schema_results, errors = {}, {}, 0
+    lp_of = {g["id"]: g.get("last_played") or 0 for g in DATA["games"]["steam"]}
+
+    def flush():
+        if not results and not schema_results:
+            return
+        with mutate():
+            now = int(time.time())
+            for appid, r in results.items():
+                DATA["achievements"][appid] = dict(r, fetched=now, lp=lp_of.get(appid, 0))
+            for appid, r in schema_results.items():
+                DATA["ach_schema"][appid] = dict(r, fetched=now)
+            DATA["synced"]["achievements"] = now
+            save()
+        results.clear()
+        schema_results.clear()
+
+    jobs = [("p", a) for a in players] + [("s", a) for a in schemas]
+    try:
+        for kind, appid in jobs:
+            for attempt in range(2):
+                try:
+                    if kind == "p":
+                        results[appid] = fetch_player_achievements(appid, key, sid)
+                    else:
+                        schema_results[appid] = fetch_schema_count(appid, key)
+                    errors = 0
+                    break
+                except SteamRateLimited:
+                    if attempt:
+                        raise
+                    ACH_JOB["msg"] = "Steam asked to slow down, waiting a minute…"
+                    time.sleep(60)
+                    ACH_JOB["msg"] = ""
+                except UserError:
+                    raise
+                except Exception as e:
+                    errors += 1
+                    print(f"Achievements for {appid} failed: {e}")
+                    if errors >= 8:
+                        raise UserError("Too many errors talking to Steam; try again later.")
+                    break
+            ACH_JOB["done"] += 1
+            if len(results) + len(schema_results) >= 20:
+                flush()
+            time.sleep(0.15)
+        flush()
+        ACH_JOB["msg"] = f"Achievements updated for {len(jobs)} game{'s' if len(jobs) != 1 else ''}"
+    except SteamRateLimited:
+        flush()
+        ACH_JOB["msg"] = "Steam rate limit reached; the rest is fetched on the next sync."
+    except UserError as e:
+        flush()
+        ACH_JOB["msg"] = str(e)
+    except Exception as e:
+        ACH_JOB["msg"] = f"Achievement update stopped: {e}"
+    finally:
+        ACH_JOB["running"] = False
+
+
+def sync_achievements(_body):
+    if ACH_JOB["running"]:
+        return f"Achievements are already updating ({ACH_JOB['done']}/{ACH_JOB['total']})."
+    with LOCK:
+        reload_if_changed()
+    s = DATA["settings"]
+    if not s.get("steam_api_key"):
+        raise UserError("Add your Steam Web API key in Settings first.")
+    sid = resolve_steam_id()
+    players, schemas = ach_todo()
+    if not players and not schemas:
+        return "Achievements are up to date."
+    ACH_JOB.update(running=True, done=0, total=len(players) + len(schemas), msg="", started=int(time.time()))
+    threading.Thread(target=ach_worker, args=(players, schemas, s["steam_api_key"], sid), daemon=True).start()
+    parts = []
+    if players:
+        parts.append(f"{len(players)} Steam game{'s' if len(players) != 1 else ''}")
+    if schemas:
+        parts.append(f"{len(schemas)} Steam version{'s' if len(schemas) != 1 else ''} of your other games")
+    return "Updating achievements for " + " and ".join(parts) + " in the background…"
 
 
 # --------------------------------------------------------------------------- Epic account (full owned library)
@@ -1197,9 +1405,29 @@ def build_state():
     for k, grp in groups.items():
         if not grp["img"]:  # Steam artwork first (same size everywhere), then e.g. Epic's own picture
             grp["img"] = d["art"].get(k) or imgs.get(k) or None
+    for k, grp in groups.items():
+        if grp["steam_appid"]:
+            a = d["achievements"].get(grp["steam_appid"])
+            if a:
+                t = a.get("total") or 0
+                grp["ach"] = {"src": "steam", "done": a.get("done", 0), "total": t,
+                              "pct": round(100 * a.get("done", 0) / t) if t else None, "last": a.get("last_unlock")}
+        else:
+            appid = steam_appid_from_art(d["art"].get(k))
+            sc = d["ach_schema"].get(appid) if appid else None
+            if sc:
+                grp["ach"] = {"src": "steam_version", "total": sc.get("total", 0), "appid": appid}
+    steam_ids = {str(g["id"]) for g in d["games"]["steam"]}
     for w in d["wishlist"]:
         grp = groups.get(norm(w["name"]))
         w["owned_on"] = sorted(grp["platforms"].keys(), key=PLATFORMS.index) if grp else []
+        w.setdefault("kind", None)
+        if w.get("kind") == "dlc":
+            base = groups.get(norm(w.get("parent_name") or "")) if w.get("parent_name") else None
+            on = set(base["platforms"].keys()) if base else set()
+            if w.get("parent_appid") and str(w["parent_appid"]) in steam_ids:
+                on.add("steam")
+            w["base_on"] = sorted(on, key=PLATFORMS.index)
     s = d["settings"]
     return {
         "settings": {"steam_id": s.get("steam_id", ""), "country": s.get("country", "NL"),
@@ -1213,6 +1441,7 @@ def build_state():
                     for n, v in sorted(d["devices"].items())],
         "synced": d["synced"],
         "art_pending": len(art_missing()),
+        "ach_job": dict(ACH_JOB),
         "img_cache": cache_stats(),
         "local": {"device": device_name(), "data_file": str(DATA_FILE), "data_dir": str(DATA_FILE.parent),
                   "custom_dir": bool(LOCAL.get("data_dir")), "data_ok": data_ok(), "app_dir": str(APP_DIR),
@@ -1230,6 +1459,7 @@ ROUTES = {
     "/api/sync/wishlist": sync_wishlist,
     "/api/sync/xbox": sync_xbox,
     "/api/sync/epic": sync_epic,
+    "/api/sync/achievements": sync_achievements,
     "/api/epic/connect": epic_connect,
     "/api/epic/disconnect": epic_disconnect,
     "/api/scan": scan_device,
@@ -1340,6 +1570,9 @@ label{display:block;font-size:12px;color:var(--mute);margin:8px 0 3px}label inpu
 .owned{color:var(--warn);font-size:12px}.toast{position:fixed;bottom:20px;right:20px;background:var(--panel2);border:1px solid var(--line);border-left:4px solid var(--steam);padding:12px 16px;border-radius:6px;max-width:440px;box-shadow:0 8px 30px #0008;display:none;z-index:9;white-space:pre-line}
 .toast.err{border-left-color:var(--bad)}.empty{padding:40px;text-align:center;color:var(--mute)}
 .list{max-height:360px;overflow:auto}.list div{padding:4px 0;border-bottom:1px solid #1c2735}
+.ach{display:flex;align-items:center;gap:6px;justify-content:flex-end;white-space:nowrap;font-variant-numeric:tabular-nums}
+.ach .bar{width:70px;height:6px;border-radius:3px;background:var(--panel2);overflow:hidden}.ach .bar i{display:block;height:100%;background:var(--steam)}
+.ach.full .bar i{background:#e8c547}.ach.full{color:#e8c547}
 .syncrow{display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid #1c2735}.syncrow .n{width:120px;font-weight:600}.syncrow .t{flex:1;color:var(--mute);font-size:12.5px}
 </style></head><body>
 <header><h1><span>&#9654;</span> Game Tracker</h1>
@@ -1366,29 +1599,38 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>showTab(b.datas
 function showTab(t){document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x.dataset.tab===t));document.querySelectorAll('main section').forEach(s=>s.hidden=s.id!==t)}
 function header(){const L=S.local,m=$('#mode');m.textContent=(L.data_ok?'':'⚠ ')+L.device+' · '+L.data_dir;m.title='Data file: '+L.data_file;m.className='modepill'+(L.data_ok?'':' bad');
  $('#banner').innerHTML=L.data_ok?'':`<div class="banner">⚠ The data folder <b>${esc(L.data_dir)}</b> isn't reachable. Connect the network drive (or pick another folder in Settings &amp; Sync), then reload this page.</div>`;
- const t=Math.max(0,...Object.values(S.synced||{}));$('#lastsync').textContent=(S.art_pending?`Fetching artwork… ${S.art_pending} left · `:'')+(t?'Last sync '+ago(t):'')}
+ const t=Math.max(0,...Object.values(S.synced||{}));$('#lastsync').textContent=(S.ach_job&&S.ach_job.running?`Achievements ${S.ach_job.done}/${S.ach_job.total}${S.ach_job.msg?' ('+S.ach_job.msg+')':''} · `:'')+(S.art_pending?`Fetching artwork… ${S.art_pending} left · `:'')+(t?'Last sync '+ago(t):'')}
+function achCell(g){const a=g.ach;if(!a)return '<span class="mute">—</span>';
+ if(a.src==='steam_version')return a.total?`<span class="mute" title="You don't own this on Steam; the Steam version has ${a.total} achievements">${a.total} on Steam</span>`:'<span class="mute" title="The Steam version has no achievements">none</span>';
+ if(!a.total)return '<span class="mute" title="This game has no Steam achievements">none</span>';
+ return `<div class="ach${a.pct===100?' full':''}" title="${a.done} of ${a.total} achievements${a.last?' · last unlocked '+ago(a.last):''}"><div class="bar"><i style="width:${a.pct}%"></i></div>${a.pct===100?'🏆 ':''}${a.done}/${a.total}</div>`}
 function render(){if(!S)return;renderLib();renderWl();renderIns();renderSet();header();checkArt()}
 let artPoll=null,artLast=-1,artSame=0;
-function checkArt(){clearTimeout(artPoll);if(!S||!S.art_pending)return;
- if(S.art_pending===artLast){if(++artSame>4)return}else{artSame=0;artLast=S.art_pending}
+function checkArt(){clearTimeout(artPoll);const job=S&&S.ach_job&&S.ach_job.running;if(!S||(!S.art_pending&&!job)){if(artLast!==-1&&S&&S.ach_job&&S.ach_job.msg&&artLast!=='done'){artLast='done'}return}
+ const sig=S.art_pending+':'+(S.ach_job?S.ach_job.done:0);if(sig===artLast&&!job){if(++artSame>4)return}else{artSame=0;artLast=sig}
  artPoll=setTimeout(async()=>{try{const r=await fetch('/api/state');if(r.ok){S=await r.json();
-  if(!document.activeElement||document.activeElement.id!=='q')renderLib();renderIns();header()}}catch(e){}checkArt()},4000)}
+  const was=job;if(!document.activeElement||document.activeElement.id!=='q')renderLib();renderIns();header();
+  if(was&&!S.ach_job.running&&S.ach_job.msg)toast(S.ach_job.msg)}}catch(e){}checkArt()},4000)}
 function renderLib(){const el=$('#library');if(!S.library.length){el.innerHTML=`<div class="empty"><h2>No games yet</h2><p>Open <b>Settings &amp; Sync</b>, add your Steam details, then hit <b>Sync all</b>.</p></div>`;return}
  const F={all:g=>1,steam:g=>g.platforms.steam,epic:g=>g.platforms.epic,ubisoft:g=>g.platforms.ubisoft,xbox:g=>g.platforms.xbox,
-  nosteam:g=>!g.platforms.steam,multi:g=>Object.keys(g.platforms).length>1,inst:g=>g.installed_on.length,notinst:g=>!g.installed_on.length,unplayed:g=>g.platforms.steam&&!g.playtime_min,imp:g=>P.some(p=>g.platforms[p]&&g.platforms[p].imported_ids.length)};
- const L={all:'All',steam:'Steam',epic:'Epic',ubisoft:'Ubisoft',xbox:'Xbox',nosteam:'Not on Steam',multi:'On 2+ launchers',inst:'Installed somewhere',notinst:'Not installed',unplayed:'Steam: never played',imp:'Imported'};
+  nosteam:g=>!g.platforms.steam,multi:g=>Object.keys(g.platforms).length>1,inst:g=>g.installed_on.length,notinst:g=>!g.installed_on.length,unplayed:g=>g.platforms.steam&&!g.playtime_min,imp:g=>P.some(p=>g.platforms[p]&&g.platforms[p].imported_ids.length),
+  perfect:g=>g.ach&&g.ach.src==='steam'&&g.ach.pct===100,achprog:g=>g.ach&&g.ach.src==='steam'&&g.ach.done>0&&g.ach.pct<100,
+  achnone:g=>g.ach&&g.ach.src==='steam'&&g.ach.total>0&&!g.ach.done,steamach:g=>g.ach&&g.ach.src==='steam_version'&&g.ach.total>0};
+ const L={all:'All',steam:'Steam',epic:'Epic',ubisoft:'Ubisoft',xbox:'Xbox',nosteam:'Not on Steam',multi:'On 2+ launchers',inst:'Installed somewhere',notinst:'Not installed',unplayed:'Steam: never played',imp:'Imported',
+  perfect:'🏆 100%',achprog:'Achievements in progress',achnone:'Achievements not started',steamach:'Steam version has achievements'};
  const rmBtns=g=>P.filter(p=>g.platforms[p]&&g.platforms[p].imported_ids.length).map(p=>`<button class="btn sm danger" title="Remove the imported ${PN[p]} entry" data-rm="${p}" data-ids="${esc(JSON.stringify(g.platforms[p].imported_ids))}" data-name="${esc(g.name)}">✕ ${PN[p]}</button>`).join(' ');
  const q=lib.q.toLowerCase(),D=g=>!lib.dev||g.installed_on.includes(lib.dev);
  let rows=S.library.filter(g=>F[lib.f](g)&&D(g)&&(!q||g.name.toLowerCase().includes(q)));
- const key={name:g=>g.name.toLowerCase(),playtime:g=>g.playtime_min,last:g=>g.last_played,plat:g=>Object.keys(g.platforms).length,dev:g=>g.installed_on.length}[lib.sort];
+ const key={name:g=>g.name.toLowerCase(),playtime:g=>g.playtime_min,last:g=>g.last_played,plat:g=>Object.keys(g.platforms).length,dev:g=>g.installed_on.length,
+  ach:g=>!g.ach?-2:g.ach.src==='steam'?(g.ach.total?g.ach.pct:-1):-1.5+(g.ach.total?0.4:0)}[lib.sort];
  rows.sort((a,b)=>{const x=key(a),y=key(b);return (x<y?-1:x>y?1:0)*lib.dir});
  const arrow=k=>lib.sort===k?(lib.dir>0?' ▲':' ▼'):'';
  el.innerHTML=`<div class="bar"><input type="text" class="search" id="q" placeholder="Search ${S.library.length} games…" value="${esc(lib.q)}">
  <select id="devsel"><option value="">Any device</option>${S.devices.map(d=>`<option value="${esc(d.name)}"${lib.dev===d.name?' selected':''}>Installed on ${esc(d.name)}${d.name===me()?' (this device)':''}</option>`).join('')}</select>
  ${Object.keys(F).map(k=>`<button class="chip${lib.f===k?' on':''}" data-f="${k}">${L[k]} <span class="mute">${S.library.filter(g=>F[k](g)&&D(g)).length}</span></button>`).join('')}</div>
- <table><thead><tr><th style="width:100px"></th><th data-s="name">Game${arrow('name')}</th><th data-s="plat">Launchers${arrow('plat')}</th><th data-s="dev">Installed on${arrow('dev')}</th><th data-s="playtime" class="num">Steam playtime${arrow('playtime')}</th><th data-s="last" class="num">Last played${arrow('last')}</th><th></th></tr></thead>
+ <table><thead><tr><th style="width:100px"></th><th data-s="name">Game${arrow('name')}</th><th data-s="plat">Launchers${arrow('plat')}</th><th data-s="dev">Installed on${arrow('dev')}</th><th data-s="ach" class="num">Achievements${arrow('ach')}</th><th data-s="playtime" class="num">Steam playtime${arrow('playtime')}</th><th data-s="last" class="num">Last played${arrow('last')}</th><th></th></tr></thead>
  <tbody>${rows.slice(0,2000).map(g=>`<tr><td>${img(g)}</td><td>${g.steam_appid?`<a href="https://store.steampowered.com/app/${esc(g.steam_appid)}" target="_blank">${esc(g.name)}</a>`:esc(g.name)}</td>
- <td>${P.filter(p=>g.platforms[p]).map(p=>badge(p,g.platforms[p])).join('')}</td><td>${devs(g.installed_on)||'<span class="mute">—</span>'}</td><td class="num">${hrs(g.playtime_min)}</td><td class="num mute">${g.last_played?ago(g.last_played):'—'}</td><td class="num">${rmBtns(g)}</td></tr>`).join('')}</tbody></table>
+ <td>${P.filter(p=>g.platforms[p]).map(p=>badge(p,g.platforms[p])).join('')}</td><td>${devs(g.installed_on)||'<span class="mute">—</span>'}</td><td class="num">${achCell(g)}</td><td class="num">${hrs(g.playtime_min)}</td><td class="num mute">${g.last_played?ago(g.last_played):'—'}</td><td class="num">${rmBtns(g)}</td></tr>`).join('')}</tbody></table>
  ${rows.length?'':'<div class="empty">No games match.</div>'}<p class="mute" style="font-size:12px">A dot on a launcher badge means installed on at least one device. Click a badge to launch it on the device you're using.</p>`;
  $('#q').oninput=e=>{lib.q=e.target.value;renderLib();const n=$('#q');n.focus();n.setSelectionRange(n.value.length,n.value.length)};
  $('#devsel').onchange=e=>{lib.dev=e.target.value;renderLib()};
@@ -1403,35 +1645,56 @@ function renderWl(){const el=$('#wishlist'),W=S.wishlist;if(!W.length){el.innerH
  const rows=W.filter(F[wl.f]).sort(srt[wl.sort]);
  el.innerHTML=`<div class="bar">${Object.keys(F).map(k=>`<button class="chip${wl.f===k?' on':''}" data-f="${k}">${L[k]} <span class="mute">${W.filter(F[k]).length}</span></button>`).join('')}
  <span class="sp"></span><select id="wsort">${[['priority','Your wishlist order'],['discount','Biggest discount'],['price','Lowest price'],['added','Recently added'],['name','Name']].map(([v,t])=>`<option value="${v}"${wl.sort===v?' selected':''}>${t}</option>`).join('')}</select></div>
- <div class="panel" style="padding:4px 8px">${rows.map(w=>{const other=w.owned_on.filter(p=>p!=='steam');
- return `<div class="wl">${img(w)}<div class="nm"><b><a href="https://store.steampowered.com/app/${esc(w.appid)}" target="_blank">${esc(w.name)}</a></b>
+ ${wl.f==='sale'?wlSections(rows):`<div class="panel" style="padding:4px 8px">${rows.map(wlRow).join('')||'<div class="empty">Nothing here.</div>'}</div>`}`;
+ el.querySelectorAll('[data-f]').forEach(b=>b.onclick=()=>{wl.f=b.dataset.f;renderWl()});$('#wsort').onchange=e=>{wl.sort=e.target.value;renderWl()}}
+function dlcLine(w){if(w.kind!=='dlc')return '';const base=w.parent_name?esc(w.parent_name):'its base game',on=w.base_on||[];
+ return `<span style="font-size:12px;display:block" class="${on.includes('steam')?'mute':'owned'}">DLC for ${w.parent_appid?`<a href="https://store.steampowered.com/app/${esc(w.parent_appid)}" target="_blank">${base}</a>`:base} · ${on.includes('steam')?'✔ you own the base game on Steam':on.length?`⚠ base game owned on ${on.map(p=>PN[p]).join(' & ')}, not on Steam — this Steam DLC won't work with that copy`:'⚠ you don\'t own the base game'}</span>`}
+function wlSections(rows){const kinds=[['game','Games'],['dlc','DLC'],['other','Other (soundtracks, software, demos)']];
+ const by=k=>rows.filter(w=>(w.kind||'game')===k);const old=rows.some(w=>!w.kind);
+ return (old?'<p class="mute">Sync your wishlist once more to sort DLC from games.</p>':'')+kinds.filter(([k])=>by(k).length||k!=='other').map(([k,t])=>`<h3 style="margin:18px 0 6px">${t} on sale <span class="mute">(${by(k).length})</span></h3>
+ <div class="panel" style="padding:4px 8px">${by(k).map(wlRow).join('')||'<div class="empty">Nothing on sale here.</div>'}</div>`).join('')}
+function wlRow(w){const other=w.owned_on.filter(p=>p!=='steam');
+ return `<div class="wl">${img(w)}<div class="nm"><b><a href="https://store.steampowered.com/app/${esc(w.appid)}" target="_blank">${esc(w.name)}</a>${w.kind==='dlc'?' <span class="badge" style="color:var(--mute)">DLC</span>':''}</b>${dlcLine(w)}
  ${w.owned_on.includes('steam')?`<span class="owned">✔ Already in your Steam library — you can remove it from the wishlist</span>`:other.length?`<span class="owned">⚠ You already own this on ${other.map(p=>PN[p]).join(' & ')} — only buy again if you want it on Steam</span>`:`<span class="mute" style="font-size:12px">${w.coming_soon?'Coming soon · ':''}Added ${ago(w.date_added)}</span>`}</div>
  <div>${w.owned_on.map(p=>`<span class="badge ${p}">${PN[p]}</span>`).join('')}</div>
- <div class="price">${w.discount>0?`<span class="disc">-${w.discount}%</span>`:''}${w.original_price&&w.discount>0?`<s>${esc(w.original_price)}</s>`:''}<b>${esc(w.price||(w.coming_soon?'TBA':'—'))}</b></div></div>`}).join('')||'<div class="empty">Nothing here.</div>'}</div>`;
- el.querySelectorAll('[data-f]').forEach(b=>b.onclick=()=>{wl.f=b.dataset.f;renderWl()});$('#wsort').onchange=e=>{wl.sort=e.target.value;renderWl()}}
+ <div class="price">${w.discount>0?`<span class="disc">-${w.discount}%</span>`:''}${w.original_price&&w.discount>0?`<s>${esc(w.original_price)}</s>`:''}<b>${esc(w.price||(w.coming_soon?'TBA':'—'))}</b></div></div>`}
 function renderIns(){const el=$('#insights'),G=S.library,W=S.wishlist;
  const steamN=G.filter(g=>g.platforms.steam).length,noSteam=G.filter(g=>!g.platforms.steam),multi=G.filter(g=>Object.keys(g.platforms).length>1);
  const unplayed=G.filter(g=>g.platforms.steam&&!g.playtime_min),dupWl=W.filter(w=>w.owned_on.length),sale=W.filter(w=>w.discount>0&&!w.owned_on.length);
  const multiDev=G.filter(g=>g.installed_on.length>1),total=G.reduce((a,g)=>a+g.playtime_min,0),top=[...G].sort((a,b)=>b.playtime_min-a.playtime_min).slice(0,10).filter(g=>g.playtime_min);
+ const A=G.filter(g=>g.ach&&g.ach.src==='steam'&&g.ach.total),achDone=A.reduce((a,g)=>a+g.ach.done,0),achTot=A.reduce((a,g)=>a+g.ach.total,0);
+ const perfect=A.filter(g=>g.ach.pct===100),started=A.filter(g=>g.ach.done>0),avg=started.length?Math.round(started.reduce((a,g)=>a+g.ach.pct,0)/started.length):0;
+ const close=started.filter(g=>g.ach.pct<100).sort((a,b)=>b.ach.pct-a.ach.pct||((a.ach.total-a.ach.done)-(b.ach.total-b.ach.done))).slice(0,15);
+ const steamVer=G.filter(g=>g.ach&&g.ach.src==='steam_version'&&g.ach.total).sort((a,b)=>b.ach.total-a.ach.total);
  const share=G.length?Math.round(steamN/G.length*100):0,lst=(arr,f)=>arr.length?`<div class="list">${arr.map(f).join('')}</div>`:'<p>None 🎉</p>';
  el.innerHTML=`<div class="cards"><div class="card"><div class="v">${G.length}</div><div class="l">Unique games across launchers</div></div>
  ${P.map(p=>`<div class="card"><div class="v" style="color:var(--${p})">${S.counts[p]}</div><div class="l">${PN[p]} entries</div></div>`).join('')}
- <div class="card"><div class="v">${share}%</div><div class="l">of your library is on Steam</div></div><div class="card"><div class="v">${S.devices.length}</div><div class="l">Devices tracked</div></div><div class="card"><div class="v">${Math.round(total/60)} h</div><div class="l">Total Steam playtime</div></div></div>
+ <div class="card"><div class="v">${share}%</div><div class="l">of your library is on Steam</div></div><div class="card"><div class="v">${S.devices.length}</div><div class="l">Devices tracked</div></div><div class="card"><div class="v">${Math.round(total/60)} h</div><div class="l">Total Steam playtime</div></div>
+ <div class="card"><div class="v">${achDone}</div><div class="l">Achievements unlocked${achTot?` of ${achTot} (${Math.round(achDone/achTot*100)}%)`:''}</div></div>
+ <div class="card"><div class="v" style="color:#e8c547">${perfect.length}</div><div class="l">Games at 100% 🏆</div></div>
+ <div class="card"><div class="v">${avg}%</div><div class="l">Average completion of started games</div></div></div>
  <div class="grid2"><div class="panel"><h3>Wishlist games you already own (${dupWl.length})</h3><p>Avoid double-buying — or decide if Steam is worth it for these.</p>
  ${lst(dupWl,w=>`<div>${esc(w.name)} <span class="mute">— ${w.owned_on.map(p=>PN[p]).join(', ')}</span></div>`)}</div>
  <div class="panel"><h3>On sale, not owned anywhere (${sale.length})</h3><p>Safe wishlist buys right now.</p>
- ${lst(sale.sort((a,b)=>b.discount-a.discount),w=>`<div><span class="disc">-${w.discount}%</span>${esc(w.name)} <span class="mute">${esc(w.price||'')}</span></div>`)}</div>
+ ${(()=>{const srt=sale.sort((a,b)=>b.discount-a.discount),row=w=>`<div><span class="disc">-${w.discount}%</span>${esc(w.name)} <span class="mute">${esc(w.price||'')}</span>${w.kind==='dlc'&&!(w.base_on||[]).includes('steam')?' <span class="owned" title="You don\'t own the base game on Steam">⚠ base game</span>':''}</div>`;
+  const gm=srt.filter(w=>w.kind!=='dlc'&&w.kind!=='other'),dl=srt.filter(w=>w.kind==='dlc'),ot=srt.filter(w=>w.kind==='other');
+  return `<h4 style="margin:6px 0 2px">Games (${gm.length})</h4>${lst(gm,row)}<h4 style="margin:12px 0 2px">DLC (${dl.length})</h4>${lst(dl,row)}${ot.length?`<h4 style="margin:12px 0 2px">Other (${ot.length})</h4>${lst(ot,row)}`:''}`})()}</div>
  <div class="panel"><h3>Installed on more than one device (${multiDev.length})</h3><p>Free up space by uninstalling where you don't play it.</p>
  ${lst(multiDev,g=>`<div>${esc(g.name)} ${devs(g.installed_on)}</div>`)}</div>
  <div class="panel"><h3>Not on Steam (${noSteam.length})</h3><p>Owned only on other launchers. Add them to Steam as “non-Steam games” to launch everything from Steam.</p>
  ${lst(noSteam,g=>`<div>${esc(g.name)} ${P.filter(p=>g.platforms[p]).map(p=>badge(p,g.platforms[p])).join('')}</div>`)}</div>
  <div class="panel"><h3>Owned on multiple launchers (${multi.length})</h3><p>Duplicates — you could uninstall the non-Steam copy.</p>
  ${lst(multi,g=>`<div>${esc(g.name)} ${P.filter(p=>g.platforms[p]).map(p=>badge(p,g.platforms[p])).join('')}</div>`)}</div>
+ <div class="panel"><h3>Closest to 100% (${close.length})</h3><p>Started games with the fewest achievements left.</p>
+ ${lst(close,g=>`<div>${esc(g.name)} <span style="float:right">${achCell(g)}</span></div>`)}</div>
+ <div class="panel"><h3>Not on Steam, but the Steam version has achievements (${steamVer.length})</h3><p>You own these elsewhere; buying them on Steam would add achievements.</p>
+ ${lst(steamVer,g=>`<div>${esc(g.name)} ${P.filter(p=>g.platforms[p]).map(p=>badge(p,g.platforms[p])).join('')}<span class="mute" style="float:right"><a href="https://store.steampowered.com/app/${esc(g.ach.appid)}" target="_blank">${g.ach.total} achievements</a></span></div>`)}</div>
  <div class="panel"><h3>Most played on Steam</h3>${lst(top,g=>`<div>${esc(g.name)} <span class="mute" style="float:right">${hrs(g.playtime_min)}</span></div>`)}</div>
  <div class="panel"><h3>Steam backlog — never played (${unplayed.length})</h3>${lst(unplayed,g=>`<div><a href="steam://rungameid/${esc(g.steam_appid)}">${esc(g.name)}</a> ${devs(g.installed_on)}</div>`)}</div></div>`}
 function renderSet(){const el=$('#settings'),s=S.settings,L=S.local;
  const sync=[['steam','Steam','Owned games + playtime (Steam Web API)'],['wishlist','Wishlist','Steam wishlist with current prices & discounts'],
  ...(L.epic.connected?[['epic','Epic account','Full Epic library of '+esc(L.epic.name||'your account')+' (connected on this device)']]:[]),
+ ['achievements','Achievements','Steam achievement progress, plus achievement counts of the Steam version for games you own elsewhere'+(S.ach_job&&S.ach_job.running?` — updating ${S.ach_job.done}/${S.ach_job.total}`:'')],
  ['xbox','Xbox history','OpenXBL play history (PC + console)'],['scan','This device','Installed Steam, Epic (launcher/Legendary/Heroic), Ubisoft and Xbox games on '+esc(me())]];
  el.innerHTML=`<div class="panel"><h3>This device &amp; shared data</h3><p>Every device that points to the same folder (e.g. a network drive) shares one library. Name each device so you can see where games are installed.</p>
  <div class="grid2"><label>Name for this device<input type="text" id="d_name" value="${esc(L.device)}" placeholder="e.g. Gaming-PC, Laptop, Steam Deck"></label>
@@ -1451,7 +1714,7 @@ function renderSet(){const el=$('#settings'),s=S.settings,L=S.local;
  <div class="panel"><h3>Xbox (optional)</h3><p>A free key from <a href="https://xbl.io" target="_blank">OpenXBL (xbl.io)</a> reads your Xbox play history. Installed Xbox PC games are found by scanning each device.</p>
  <label>OpenXBL API key<input type="password" id="k_xbl" placeholder="${s.openxbl_key?'Saved '+esc(s.openxbl_key):'Paste key (optional)'}"></label>
  <p style="margin-top:10px">Keys are stored in the shared data file — keep the share private.</p><button class="btn pri" id="savekeys">Save settings</button></div></div>
- <div class="panel"><h3>Sync</h3>${sync.map(([k,n,t])=>{const ts=k==='scan'?S.synced['device:'+me()]:S.synced[k];const c=k==='wishlist'?S.wishlist.length+' items · ':k==='scan'?'':S.counts[k]+' items · ';
+ <div class="panel"><h3>Sync</h3>${sync.map(([k,n,t])=>{const ts=k==='scan'?S.synced['device:'+me()]:S.synced[k];const c=k==='wishlist'?S.wishlist.length+' items · ':k==='scan'||k==='achievements'?'':S.counts[k]+' items · ';
  return `<div class="syncrow"><span class="n">${n}</span><span class="t">${t}<br>${c}synced ${ago(ts)}</span><button class="btn sm" data-sync="${k}">${k==='scan'?'Scan':'Sync'}</button></div>`}).join('')}</div>
  <div class="panel"><h3>Devices (${S.devices.length})</h3><p>Each device reports its installed games when you click <b>Scan</b> on it (or run <code>game_tracker.py --report</code> on a schedule).</p>
  ${S.devices.length?`<table><thead><tr><th>Device</th><th>OS</th><th>Last report</th>${P.map(p=>`<th class="num">${PN[p]}</th>`).join('')}<th></th></tr></thead><tbody>${S.devices.map(d=>`<tr><td>${devs([d.name])}</td><td class="mute">${esc(d.os)}</td><td class="mute">${ago(d.last_seen)}</td>${P.map(p=>`<td class="num">${d.counts[p]}</td>`).join('')}<td class="num"><button class="btn sm danger" data-rmdev="${esc(d.name)}">Remove</button></td></tr>`).join('')}</tbody></table>`:'<p>No devices yet — click <b>Scan</b> above.</p>'}</div>
@@ -1475,7 +1738,7 @@ function renderSet(){const el=$('#settings'),s=S.settings,L=S.local;
 async function doSync(keys,btn){const all=$('#syncall');all.disabled=true;if(btn)btn.disabled=true;const msgs=[];let bad=0;
  for(const k of keys){all.textContent='Syncing '+k+'…';try{msgs.push((await api(k==='scan'?'/api/scan':'/api/sync/'+k,{})).message)}catch(e){bad++;msgs.push(k+': '+e.message)}}
  all.disabled=false;all.textContent='Sync all';if(btn)btn.disabled=false;toast(msgs.join('\n'),bad===keys.length)}
-$('#syncall').onclick=()=>{const k=['steam','wishlist'];if(S&&S.local.epic.connected)k.push('epic');if(S&&S.settings.openxbl_key)k.push('xbox');k.push('scan');doSync(k)};
+$('#syncall').onclick=()=>{const k=['steam','wishlist'];if(S&&S.local.epic.connected)k.push('epic');k.push('achievements');if(S&&S.settings.openxbl_key)k.push('xbox');k.push('scan');doSync(k)};
 // Pick up changes other devices make to the shared data (every 30 s, only while the tab is visible).
 setInterval(async()=>{if(document.hidden||!S)return;const a=document.activeElement;if(a&&/INPUT|TEXTAREA|SELECT/.test(a.tagName))return;
  try{const r=await fetch('/api/state');if(r.ok){S=await r.json();render()}}catch(e){}},30000);
