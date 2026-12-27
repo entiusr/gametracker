@@ -1569,9 +1569,11 @@ label{display:block;font-size:12px;color:var(--mute);margin:8px 0 3px}label inpu
 .price{text-align:right;min-width:110px}.price s{color:var(--mute);font-size:12px;margin-right:6px}.disc{background:var(--sale);color:#1b2838;font-weight:700;padding:2px 6px;border-radius:3px;font-size:12px;margin-right:6px}
 .owned{color:var(--warn);font-size:12px}.toast{position:fixed;bottom:20px;right:20px;background:var(--panel2);border:1px solid var(--line);border-left:4px solid var(--steam);padding:12px 16px;border-radius:6px;max-width:440px;box-shadow:0 8px 30px #0008;display:none;z-index:9;white-space:pre-line}
 .toast.err{border-left-color:var(--bad)}.empty{padding:40px;text-align:center;color:var(--mute)}
-.list{max-height:360px;overflow:auto}.list div{padding:4px 0;border-bottom:1px solid #1c2735}
+.list{max-height:360px;overflow:auto;padding-right:6px}.list>div{padding:5px 0;border-bottom:1px solid #1c2735}
+.list>div.row{display:flex;align-items:center;gap:10px}.list .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.list .val{flex:none;text-align:right;white-space:nowrap}
 .ach{display:flex;align-items:center;gap:6px;justify-content:flex-end;white-space:nowrap;font-variant-numeric:tabular-nums}
-.ach .bar{width:70px;height:6px;border-radius:3px;background:var(--panel2);overflow:hidden}.ach .bar i{display:block;height:100%;background:var(--steam)}
+.ach .n{display:inline-block;min-width:76px;text-align:right}.ach .bar{flex:none;width:70px;height:6px;border-radius:3px;background:var(--panel2);overflow:hidden}.ach .bar i{display:block;height:100%;background:var(--steam)}
 .ach.full .bar i{background:#e8c547}.ach.full{color:#e8c547}
 .syncrow{display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid #1c2735}.syncrow .n{width:120px;font-weight:600}.syncrow .t{flex:1;color:var(--mute);font-size:12.5px}
 </style></head><body>
@@ -1603,7 +1605,7 @@ function header(){const L=S.local,m=$('#mode');m.textContent=(L.data_ok?'':'⚠ 
 function achCell(g){const a=g.ach;if(!a)return '<span class="mute">—</span>';
  if(a.src==='steam_version')return a.total?`<span class="mute" title="You don't own this on Steam; the Steam version has ${a.total} achievements">${a.total} on Steam</span>`:'<span class="mute" title="The Steam version has no achievements">none</span>';
  if(!a.total)return '<span class="mute" title="This game has no Steam achievements">none</span>';
- return `<div class="ach${a.pct===100?' full':''}" title="${a.done} of ${a.total} achievements${a.last?' · last unlocked '+ago(a.last):''}"><div class="bar"><i style="width:${a.pct}%"></i></div>${a.pct===100?'🏆 ':''}${a.done}/${a.total}</div>`}
+ return `<div class="ach${a.pct===100?' full':''}" title="${a.done} of ${a.total} achievements${a.last?' · last unlocked '+ago(a.last):''}"><div class="bar"><i style="width:${a.pct}%"></i></div><span class="n">${a.pct===100?'🏆 ':''}${a.done}/${a.total}</span></div>`}
 function render(){if(!S)return;renderLib();renderWl();renderIns();renderSet();header();checkArt()}
 let artPoll=null,artLast=-1,artSame=0;
 function checkArt(){clearTimeout(artPoll);const job=S&&S.ach_job&&S.ach_job.running;if(!S||(!S.art_pending&&!job)){if(artLast!==-1&&S&&S.ach_job&&S.ach_job.msg&&artLast!=='done'){artLast='done'}return}
@@ -1686,10 +1688,10 @@ function renderIns(){const el=$('#insights'),G=S.library,W=S.wishlist;
  <div class="panel"><h3>Owned on multiple launchers (${multi.length})</h3><p>Duplicates — you could uninstall the non-Steam copy.</p>
  ${lst(multi,g=>`<div>${esc(g.name)} ${P.filter(p=>g.platforms[p]).map(p=>badge(p,g.platforms[p])).join('')}</div>`)}</div>
  <div class="panel"><h3>Closest to 100% (${close.length})</h3><p>Started games with the fewest achievements left.</p>
- ${lst(close,g=>`<div>${esc(g.name)} <span style="float:right">${achCell(g)}</span></div>`)}</div>
+ ${lst(close,g=>`<div class="row"><span class="nm" title="${esc(g.name)}">${esc(g.name)}</span><span class="val">${achCell(g)}</span></div>`)}</div>
  <div class="panel"><h3>Not on Steam, but the Steam version has achievements (${steamVer.length})</h3><p>You own these elsewhere; buying them on Steam would add achievements.</p>
- ${lst(steamVer,g=>`<div>${esc(g.name)} ${P.filter(p=>g.platforms[p]).map(p=>badge(p,g.platforms[p])).join('')}<span class="mute" style="float:right"><a href="https://store.steampowered.com/app/${esc(g.ach.appid)}" target="_blank">${g.ach.total} achievements</a></span></div>`)}</div>
- <div class="panel"><h3>Most played on Steam</h3>${lst(top,g=>`<div>${esc(g.name)} <span class="mute" style="float:right">${hrs(g.playtime_min)}</span></div>`)}</div>
+ ${lst(steamVer,g=>`<div class="row"><span class="nm" title="${esc(g.name)}">${esc(g.name)}</span><span class="val">${P.filter(p=>g.platforms[p]).map(p=>badge(p,g.platforms[p])).join('')}</span><span class="val mute" style="min-width:110px"><a href="https://store.steampowered.com/app/${esc(g.ach.appid)}" target="_blank">${g.ach.total} achievements</a></span></div>`)}</div>
+ <div class="panel"><h3>Most played on Steam</h3>${lst(top,g=>`<div class="row"><span class="nm" title="${esc(g.name)}">${esc(g.name)}</span><span class="val mute">${hrs(g.playtime_min)}</span></div>`)}</div>
  <div class="panel"><h3>Steam backlog — never played (${unplayed.length})</h3>${lst(unplayed,g=>`<div><a href="steam://rungameid/${esc(g.steam_appid)}">${esc(g.name)}</a> ${devs(g.installed_on)}</div>`)}</div></div>`}
 function renderSet(){const el=$('#settings'),s=S.settings,L=S.local;
  const sync=[['steam','Steam','Owned games + playtime (Steam Web API)'],['wishlist','Wishlist','Steam wishlist with current prices & discounts'],
