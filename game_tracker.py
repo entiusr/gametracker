@@ -254,7 +254,12 @@ def norm(name):
     s = s.replace("\u2019", "'").replace("\u2018", "'")
     s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
     s = s.replace("&", " and ")
-    s = re.sub(r"\(.*?\)|\[.*?\]", " ", s)
+    # Drop bracketed extras ("Hades (2018)" -> "hades"), unless that leaves nothing: a title such as
+    # "[REDACTED]" is its own name, so then only the brackets themselves are removed.
+    return _norm_rest(re.sub(r"\(.*?\)|\[.*?\]", " ", s)) or _norm_rest(s)
+
+
+def _norm_rest(s):
     s = re.sub(rf"\b{EDITIONS}\s+(?:edition|version|cut|bundle)\b", " ", s)
     s = re.sub(r"\bgame of the year\b|\bgoty\b|\bdirector'?s cut\b", " ", s)
     s = re.sub(r"\b(?:for )?windows(?: 10| 11)?\b|\bpc\b", " ", s)
